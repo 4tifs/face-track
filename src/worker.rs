@@ -349,16 +349,28 @@ pub fn spawn_item_worker(
             }
         }
 
-        reader.kill_and_wait();
+        let (decode_exit, decode_stderr) = reader.finish();
 
         if observations.is_empty() {
             send(WorkerEvent::ItemFailed(EncodeFailure {
                 item_id: job.id,
                 file_name: job.display_name.clone(),
                 cause: "No video frames could be decoded from the input file.".to_string(),
-                exit_code: None,
-                stderr_tail: "Check that the file is a valid video supported by FFmpeg.".to_string(),
-                command_line: format!("ffmpeg -i {:?}", job.input_path),
+                exit_code: decode_exit,
+                stderr_tail: if decode_stderr.trim().is_empty() {
+                    "FFmpeg produced no error output. Check that the file is a valid video supported by FFmpeg.".to_string()
+                } else {
+                    decode_stderr
+                        .lines()
+                        .rev()
+                        .take(12)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                },
+                command_line: reader.command_line.clone(),
             }));
             send(WorkerEvent::QueueIdle);
             return;

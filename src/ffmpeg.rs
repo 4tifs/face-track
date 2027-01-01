@@ -156,6 +156,8 @@ pub struct RawFrameReader {
     child: Child,
     stdout: BufReader<std::process::ChildStdout>,
     frame_bytes: usize,
+    stderr_buf: Arc<std::sync::Mutex<String>>,
+    pub command_line: String,
 }
 
 impl RawFrameReader {
@@ -166,17 +168,24 @@ impl RawFrameReader {
         max_frames: Option<u64>,
     ) -> Result<Self, String> {
         let mut cmd = Command::new("ffmpeg");
+        // NOTE: "-vsync" was removed in FFmpeg 9 ("Unrecognized option
+        // 'vsync'"), which made the decoder exit instantly with zero
+        // frames. "-fps_mode passthrough" is its replacement.
+        // "-map 0:v:0 -an" keeps audio out of the rawvideo pipe.
         cmd.args(["-v", "error", "-nostdin", "-i"])
             .arg(input_path)
             .args([
+                "-map",
+                "0:v:0",
+                "-an",
                 "-vf",
                 &format!("scale={decode_w}:{decode_h}:flags=area"),
                 "-pix_fmt",
                 "bgr24",
                 "-f",
                 "rawvideo",
-                "-vsync",
-                "0",
+                "-fps_mode",
+                "passthrough",
             ]);
         if let Some(n) = max_frames {
             cmd.args(["-frames:v", &n.to_string()]);
@@ -186,6 +195,10 @@ impl RawFrameReader {
             .stderr(Stdio::piped());
         configure_command(&mut cmd);
 
+        let command_line = format!(
+            "ffmpeg -v error -nostdin -i {:?} -map 0:v:0 -an -vf scale={decode_w}:{decode_h}:flags=area -pix_fmt bgr24 -f rawvideo -fps_mode passthrough -",
+            input_path
+        );
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn FFmpeg decoder: {e}"))?;
@@ -193,11 +206,26 @@ impl RawFrameReader {
             .stdout
             .take()
             .ok_or_else(|| "Failed to capture FFmpeg decoder stdout".to_string())?;
+        // Drain stderr on a thread: an undrained pipe can deadlock
+        // FFmpeg, and the text is needed for real error reporting.
+        let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let buf = Arc::clone(&stderr_buf);
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = stderr.read_to_string(&mut text);
+                if let Ok(mut guard) = buf.lock() {
+                    *guard = text;
+                }
+            });
+        }
 
         Ok(Self {
             child,
             stdout: BufReader::with_capacity(decode_w as usize * decode_h as usize * 3, stdout),
             frame_bytes: decode_w as usize * decode_h as usize * 3,
+            stderr_buf,
+            command_line,
         })
     }
 
@@ -226,6 +254,19 @@ impl RawFrameReader {
     pub fn kill_and_wait(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    /// Waits for the decoder to exit and returns (exit_code, stderr).
+    pub fn finish(&mut self) -> (Option<i32>, String) {
+        let status = self.child.wait().ok();
+        // Give the stderr drain thread a moment to flush.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let stderr = self
+            .stderr_buf
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        (status.and_then(|s| s.code()), stderr)
     }
 }
 
