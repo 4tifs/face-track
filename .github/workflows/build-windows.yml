@@ -1,0 +1,38 @@
+name: Build Windows (MSVC)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run unit tests (including embedded YuNet)
+        run: cargo test --release --target x86_64-pc-windows-msvc
+
+      - name: Build release exe (generic x86-64)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Report exact exe size
+        shell: pwsh
+        run: |
+          $exe = Get-Item "target\x86_64-pc-windows-msvc\release\face-track.exe"
+          Write-Host "Exact size: $($exe.Length) bytes ($([Math]::Round($exe.Length / 1MB, 2)) MB)"
+
+      - name: Upload face-track.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: face-track-windows-msvc
+          path: |
+            target/x86_64-pc-windows-msvc/release/face-track.exe
+            README.md
+            models/LICENSE.yunet
